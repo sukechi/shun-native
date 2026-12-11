@@ -1,0 +1,47 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "security": {
+      "csp": null
+    },
+    "windows": [
+      {
+        "dragDropEnabled": true,
+        "height": 780,
+        "label": "main",
+        "minHeight": 520,
+        "minWidth": 420,
+        "title": "シュン転送",
+        "width": 560
+      }
+    ],
+    "withGlobalTauri": true
+  },
+  "build": {
+    "frontendDist": "../src"
+  },
+  "bundle": {
+    "active": true,
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "targets": [
+      "nsis"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh",
+        "languages": [
+          "Japanese"
+        ]
+      }
+    }
+  },
+  "identifier": "jp.sukechi.shuntransfer",
+  "productName": "シュン転送",
+  "version": "0.1.0"
+}

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>シュン転送</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <div class="title">シュン転送 <span class="ver">Windows常駐版 Phase 1</span></div>
+  <div id="peer-status" class="peer-status"><span id="peer-dot" class="dot gray"></span><span id="peer-text">相手を確認しています…</span></div>
+</header>
+
+<div id="status" class="status"></div>
+
+<section id="setup-card" class="card" style="display:none">
+  <h2>はじめの設定</h2>
+  <p>保存先フォルダと、このPCの名前を決めてください。設定は一度だけです。</p>
+  <label>このPCの名前 <input id="setup-name" type="text" placeholder="例: 編集PC"></label>
+  <div class="row">
+    <button id="setup-pick-folder" class="primary">保存先フォルダを選ぶ</button>
+    <span id="setup-folder-label" class="note">未選択</span>
+  </div>
+  <button id="setup-done" class="primary" disabled>設定を保存して始める</button>
+</section>
+
+<section id="pair-card" class="card">
+  <h2>相手PCとのペアリング</h2>
+  <div id="pair-status" class="note">ペアリングされていません</div>
+  <div id="pair-actions">
+    <button id="btn-pair-host" class="primary">ペアリングコードを表示する</button>
+    <div class="row">
+      <input id="pair-code-input" type="text" placeholder="相手のコード（6文字）" maxlength="12">
+      <button id="btn-pair-join">コードでつなぐ</button>
+    </div>
+  </div>
+  <div id="pair-host-box" style="display:none">
+    <p>相手PCのシュン転送で、このコードを入力してください（5分間有効）:</p>
+    <div id="pair-code-display" class="big-code"></div>
+  </div>
+  <div id="verify-box" style="display:none">
+    <p>両方の画面に同じ数字が出ているか確認してください:</p>
+    <div id="verify-code" class="big-code"></div>
+    <div class="row">
+      <button id="btn-verify-ok" class="primary">同じ数字が出ている（確定）</button>
+      <button id="btn-verify-ng">違う（中止）</button>
+    </div>
+  </div>
+  <button id="btn-pair-reset" style="display:none">ペアリングを解除する</button>
+</section>
+
+<section class="card">
+  <h2>送る</h2>
+  <p class="note">デスクトップのシュン転送アイコンにファイルを落とすか、このウィンドウに落とすと、相手PCの保存フォルダへ送ります。相手がオフラインのときは送信待ちになり、つながったら自動で送ります。</p>
+  <button id="btn-pick-files" class="primary">ファイルを選んで送る</button>
+  <div id="send-progress-wrap" style="display:none">
+    <div id="send-label"></div>
+    <div class="bar"><div id="send-bar"></div></div>
+  </div>
+  <ul id="send-list" class="list"></ul>
+</section>
+
+<section class="card">
+  <h2>受け取る</h2>
+  <p class="note">保存先: <span id="save-folder-label">未設定</span> <button id="btn-open-folder">フォルダを開く</button></p>
+  <div id="recv-progress-wrap" style="display:none">
+    <div id="recv-label"></div>
+    <div class="bar"><div id="recv-bar"></div></div>
+  </div>
+  <ul id="recv-list" class="list"></ul>
+</section>
+
+<section class="card">
+  <h2>iPhoneとやり取りする（ブラウザ版）</h2>
+  <p class="note">iPhoneのシュン転送（ブラウザ版）から受け取る、または送るための一時接続です。</p>
+  <button id="btn-room-host" class="primary">iPhoneから受け取る（QRを表示）</button>
+  <div id="room-host-box" style="display:none">
+    <div id="room-qr" class="qr"></div>
+    <p>部屋コード: <span id="room-code-display" class="code"></span></p>
+    <p class="note">iPhoneの標準カメラでQRを読むか、ブラウザ版で部屋コードを入力してください（5分間有効）。</p>
+  </div>
+  <div class="row">
+    <input id="room-code-input" type="text" placeholder="iPhone側の部屋コード（6文字）" maxlength="12">
+    <button id="btn-room-join">iPhoneへ送るためにつなぐ</button>
+  </div>
+</section>
+
+<section class="card">
+  <h2>設定</h2>
+  <label>このPCの名前 <input id="set-name" type="text"></label>
+  <div class="row">
+    <button id="btn-change-folder">保存先フォルダを変更する</button>
+  </div>
+  <label>受信の確認
+    <select id="set-receive-mode">
+      <option value="paired-auto">ペアリング済みは自動で受け取る／それ以外は確認する（推奨）</option>
+      <option value="always-confirm">毎回確認する</option>
+      <option value="always-auto">すべて自動で受け取る</option>
+    </select>
+  </label>
+  <label class="check"><input id="set-autostart" type="checkbox"> Windowsへのログイン時に自動で起動する</label>
+  <label class="check"><input id="set-paused" type="checkbox"> 受信を一時停止する</label>
+  <button id="btn-save-settings" class="primary">設定を保存する</button>
+  <hr class="sep">
+  <h3>設定データ</h3>
+  <p class="note">設定データの場所: <span id="data-path-label">確認しています…</span></p>
+  <p class="note">設定データを削除すると、保存先の設定とペアリング情報が消えて、はじめの設定からやり直せます。自動起動も止まります。<strong>保存フォルダに受け取ったファイルは消えません。</strong></p>
+  <div class="row">
+    <button id="btn-clear-data" class="danger">設定データを削除する</button>
+    <button id="btn-clear-data-cancel" style="display:none">やめる</button>
+  </div>
+  <p id="clear-data-note" class="note" style="display:none">本当に削除しますか？もう一度「設定データを削除する」を押すと削除します。</p>
+</section>
+
+<section class="card">
+  <h2>記録</h2>
+  <ul id="log-list" class="list log"></ul>
+</section>
+
+<div id="confirm-overlay" style="display:none">
+  <div class="confirm-box">
+    <p id="confirm-text"></p>
+    <div class="row">
+      <button id="btn-confirm-ok" class="primary">受け取る</button>
+      <button id="btn-confirm-ng">受け取らない</button>
+    </div>
+  </div>
+</div>
+
+<script src="vendor/qrcode.js"></script>
+<script src="protocol.js"></script>
+<script src="signaling.js"></script>
+<script src="transfer.js"></script>
+<script src="bridge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
