@@ -8,7 +8,7 @@
 </head>
 <body>
 <header>
-  <div class="title">シュン転送 <span class="ver">Windows常駐版 Phase 1</span></div>
+  <div class="title">シュン転送 <span class="ver">Windows常駐版 v0.2.0</span></div>
   <div id="peer-status" class="peer-status"><span id="peer-dot" class="dot gray"></span><span id="peer-text">相手を確認しています…</span></div>
 </header>
 
@@ -52,7 +52,7 @@
 
 <section class="card">
   <h2>送る</h2>
-  <p class="note">デスクトップのシュン転送アイコンにファイルを落とすか、このウィンドウに落とすと、相手PCの保存フォルダへ送ります。相手がオフラインのときは送信待ちになり、つながったら自動で送ります。</p>
+  <p class="note">デスクトップのシュン転送アイコンにファイルを落とすと、ウィンドウを開かずに相手PCの保存フォルダへ送ります（開始・完了・失敗は通知とトレイでお知らせします）。相手がオフラインのときは送信待ちになり、つながったら自動で送ります。</p>
   <button id="btn-pick-files" class="primary">ファイルを選んで送る</button>
   <div id="send-progress-wrap" style="display:none">
     <div id="send-label"></div>
@@ -73,8 +73,19 @@
 
 <section class="card">
   <h2>iPhoneとやり取りする（ブラウザ版）</h2>
-  <p class="note">iPhoneのシュン転送（ブラウザ版）から受け取る、または送るための一時接続です。</p>
-  <button id="btn-room-host" class="primary">iPhoneから受け取る（QRを表示）</button>
+  <p class="note">初回だけQRでつないで、iPhoneで「このPCを覚える」を押し、この画面で承認すると、次回からQRなしで送受信できます。このPCは常駐中に自動で待ち受けます。</p>
+  <ul id="iphone-list" class="list"></ul>
+  <div id="iphone-approve-box" style="display:none">
+    <p id="iphone-approve-text"></p>
+    <div id="iphone-approve-code" class="big-code"></div>
+    <div class="row">
+      <button id="btn-iphone-approve" class="primary">同じ数字が出ている（覚える）</button>
+      <button id="btn-iphone-reject">覚えない</button>
+    </div>
+  </div>
+  <p class="note">PCからiPhoneへ送るときは、iPhoneでシュン転送を開いて覚えているPCをタップしてもらってください（iPhoneで閉じている間は受け取れません）。接続できたら上の一覧の「このiPhoneへ送る」が押せます。</p>
+  <p class="note">覚えられるiPhoneは8台までです。解除は接続中なら相手にも伝わりますが、オフラインで解除した場合は相手側の記録は相手で解除してください。</p>
+  <button id="btn-room-host" class="primary">iPhoneから受け取る（QRを表示・初回／一時接続）</button>
   <div id="room-host-box" style="display:none">
     <div id="room-qr" class="qr"></div>
     <p>部屋コード: <span id="room-code-display" class="code"></span></p>

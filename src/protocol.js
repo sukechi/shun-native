@@ -487,6 +487,258 @@ function isPresenceFresh(ts, now) {
   return typeof ts === 'number' && (now - ts) >= 0 && (now - ts) <= PAIR_PRESENCE_STALE_MS;
 }
 
+/* ---- Launch / drop decision ----
+   Dropping files on the desktop icon must never pop the window open when
+   setup is complete: the resident process queues and sends silently and
+   reports via toast/tray. Only an unfinished first-run setup may show the
+   window on a drop (there is nowhere to send to yet). A plain launch with
+   no paths opens the window as before. Mirrored in Rust (lib.rs). */
+function launchDecision(opts) {
+  const hasPaths = !!(opts && opts.hasPaths);
+  const setupComplete = !!(opts && opts.setupComplete);
+  const autostart = !!(opts && opts.autostart);
+  if (autostart) return { showWindow: false, queuePaths: hasPaths, reason: 'autostart' };
+  if (hasPaths) return { showWindow: !setupComplete, queuePaths: true, reason: setupComplete ? 'drop' : 'drop-setup' };
+  return { showWindow: true, queuePaths: false, reason: 'normal' };
+}
+
+/* ---- iPhone <-> PC remembered pairing ----
+   First contact is the usual one-time QR room. Inside that encrypted data
+   channel the iPhone asks to be remembered; the PC user must explicitly
+   approve (verification code shown on both screens). Only then does the PC
+   mint a long secret and hand it over the data channel (never in a URL/QR).
+   Both sides store {peerId, peerName, secret, pairId}; reconnects use the
+   secret-derived pair topics + peer-id check, exactly like PC<->PC pairing.
+   A room code alone can never create a remembered pairing. */
+const PAIRING_MAX_RECORDS = 8;
+function isValidPeerId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(id);
+}
+function sanitizePairingRecord(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  if (!isValidPeerId(rec.peerId)) return null;
+  if (typeof rec.secret !== 'string' || !/^[0-9a-f]{64}$/.test(rec.secret)) return null;
+  const pairId = pairIdFromSecret(rec.secret);
+  if (rec.pairId !== pairId) return null; // record must be self-consistent
+  const peerName = String(rec.peerName || '').trim().slice(0, 64) || '相手';
+  return { peerId: rec.peerId, peerName, secret: rec.secret, pairId };
+}
+function makePairingRecord(peerId, peerName, secret) {
+  if (typeof secret !== 'string' || !/^[0-9a-f]{64}$/.test(secret)) return null;
+  return sanitizePairingRecord({ peerId, peerName, secret, pairId: pairIdFromSecret(secret) });
+}
+function sanitizePairingList(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const rec of list) {
+    const clean = sanitizePairingRecord(rec);
+    if (clean && !out.some(r => r.peerId === clean.peerId)) out.push(clean);
+    if (out.length >= PAIRING_MAX_RECORDS) break;
+  }
+  return out;
+}
+/* Insert or replace (same peerId) a record. A NEW peer beyond the cap is
+   refused (reason 'full') instead of silently evicting the oldest record;
+   the caller must tell the user to unpair something first. Replacing an
+   already-remembered peer always works. */
+function tryUpsertPairing(list, rec) {
+  const clean = sanitizePairingRecord(rec);
+  const base = sanitizePairingList(list);
+  if (!clean) return { ok: false, reason: 'invalid', list: base };
+  const exists = base.some(r => r.peerId === clean.peerId);
+  if (!exists && base.length >= PAIRING_MAX_RECORDS) return { ok: false, reason: 'full', list: base };
+  return { ok: true, reason: exists ? 'replaced' : 'added', list: base.filter(r => r.peerId !== clean.peerId).concat([clean]) };
+}
+function upsertPairing(list, rec) {
+  return tryUpsertPairing(list, rec).list;
+}
+function pairingListFull(list, peerId) {
+  const base = sanitizePairingList(list);
+  return base.length >= PAIRING_MAX_RECORDS && !base.some(r => r.peerId === peerId);
+}
+function removePairing(list, peerId) {
+  return sanitizePairingList(list).filter(r => r.peerId !== peerId);
+}
+function findPairing(list, peerId) {
+  return sanitizePairingList(list).find(r => r.peerId === peerId) || null;
+}
+/* A saved-link hello is only trusted when it names the remembered peer. */
+function savedLinkHelloOk(record, helloDeviceId) {
+  return !!record && isValidPeerId(helloDeviceId) && record.peerId === helloDeviceId;
+}
+/* PC-side approval gate: a pairing request alone creates nothing. The
+   secret may only be minted from the value approve() returns, which
+   requires the PC user's explicit approval for that exact peer. Requests
+   are only accepted on the one-time QR room link, one at a time. */
+function createIphonePairingGate() {
+  let pending = null;
+  return {
+    request(req) {
+      if (!req || req.linkKind !== 'room') return { ok: false, reason: 'not-room' };
+      if (!isValidPeerId(req.peerId)) return { ok: false, reason: 'bad-id' };
+      if (pending) return { ok: false, reason: 'pending' };
+      pending = { peerId: req.peerId, peerName: String(req.peerName || 'iPhone').trim().slice(0, 64) || 'iPhone' };
+      return { ok: true, pending };
+    },
+    approve(peerId) {
+      if (!pending || pending.peerId !== peerId) return null;
+      const approved = pending;
+      pending = null;
+      return approved;
+    },
+    reject(peerId) {
+      if (pending && (!peerId || pending.peerId === peerId)) pending = null;
+    },
+    pending() { return pending; }
+  };
+}
+/* iPhone side: only store a pairing record it actually asked for, only a
+   self-consistent one, and only when it names the exact PC whose
+   native-hello is on screen (displayedPeerId). A record for any other
+   device id is ignored, so a second hello / injected record cannot swap
+   the remembered PC. */
+function shouldAcceptIphonePairRecord(requested, rec, displayedPeerId) {
+  const clean = sanitizePairingRecord(rec);
+  return !!requested && !!clean && isValidPeerId(displayedPeerId) && clean.peerId === displayedPeerId;
+}
+/* PC<->PC first pairing, guest side: a native-pair record may only be
+   stored when ALL of these hold, otherwise it is discarded (never held
+   for later, so an early/injected record cannot take effect once the
+   user confirms):
+   - it arrived on the one-time room link (never a saved paired/iPhone link)
+   - this side is the guest and the local user has already confirmed the
+     verification code (selfConfirmed, set only by the confirm button)
+   - msg.deviceId is exactly the peer that said native-hello on this flow
+   - secret/pairId are self-consistent (sanitizePairingRecord)
+   The legitimate host only sends native-pair after receiving the guest's
+   confirm, so discarding an early record does not break real pairing. */
+function acceptNativePairRecord(o) {
+  if (!o || o.linkKind !== 'room' || o.role !== 'guest' || o.selfConfirmed !== true) return null;
+  if (!isValidPeerId(o.peerHelloId) || !o.msg || o.msg.deviceId !== o.peerHelloId) return null;
+  return sanitizePairingRecord({
+    peerId: o.msg.deviceId, peerName: o.msg.name, secret: o.msg.secret, pairId: o.msg.pairId
+  });
+}
+
+/* ---- Saved-link authentication (secret possession proof) ----
+   deviceId, pair topics and offer/answer travel in cleartext on public
+   MQTT and deviceId is published in presence, so an id check alone proves
+   nothing. Every saved-link signal and the data-channel hello therefore
+   carry an HMAC-SHA256 keyed by the pairing secret:
+   - presence: HMAC over deviceId + timestamp (freshness window below)
+   - offer/answer: HMAC over kind + sessionId + both deviceIds + the
+     sender DTLS fingerprint (answer also binds the offer fingerprint)
+   - hello challenge-response (both directions): each side sends a fresh
+     random challenge in its hello; the peer answers with an HMAC over
+     both deviceIds + both DTLS fingerprints + that challenge. Binding
+     the fingerprints means a relay/MITM terminating two channels cannot
+     forward proofs, and the fresh challenge prevents replay.
+   Transfers (queue send, auto-receive, file injection) stay held until
+   the peer's hello proof verifies. A peer without a valid proof (wrong
+   secret, no proof, spoofed id) never gets to send or receive. */
+const AUTH_PRESENCE_WINDOW_MS = 120000;
+const AUTH_TIMEOUT_MS = 10000;
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+function sha256Bytes(data) {
+  const h = createSha256();
+  h.update(data);
+  return hexToBytes(h.digestHex());
+}
+function hmacSha256Hex(secret, message) {
+  if (typeof secret !== 'string' || !/^[0-9a-f]{64}$/.test(secret)) return '';
+  let key = hexToBytes(secret);
+  if (key.length > 64) key = sha256Bytes(key);
+  const ipad = new Uint8Array(64);
+  const opad = new Uint8Array(64);
+  for (let i = 0; i < 64; i++) {
+    const b = i < key.length ? key[i] : 0;
+    ipad[i] = b ^ 0x36;
+    opad[i] = b ^ 0x5c;
+  }
+  const msg = new TextEncoder().encode(String(message));
+  const inner = new Uint8Array(64 + msg.length);
+  inner.set(ipad, 0); inner.set(msg, 64);
+  const innerHash = sha256Bytes(inner);
+  const outer = new Uint8Array(64 + innerHash.length);
+  outer.set(opad, 0); outer.set(innerHash, 64);
+  return bytesToHex(sha256Bytes(outer));
+}
+function authProof(secret, parts) {
+  return hmacSha256Hex(secret, ['shun-auth-v1'].concat(parts.map(x => String(x == null ? '' : x))).join('\n'));
+}
+function proofEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function fingerprintOf(sdpOrFp) {
+  const fp = parseFingerprint(sdpOrFp);
+  if (fp) return fp;
+  const raw = String(sdpOrFp || '').replace(/:/g, '').toUpperCase();
+  return /^[0-9A-F]{32,}$/.test(raw) ? raw : '';
+}
+function presenceProof(secret, deviceId, ts) {
+  return authProof(secret, ['presence', deviceId, ts]);
+}
+function presenceMessageOk(record, msg, now) {
+  if (!record || !msg || msg.deviceId !== record.peerId) return false;
+  if (typeof msg.ts !== 'number' || !isFinite(msg.ts)) return false;
+  if (Math.abs((typeof now === 'number' ? now : Date.now()) - msg.ts) > AUTH_PRESENCE_WINDOW_MS) return false;
+  return proofEquals(msg.auth, presenceProof(record.secret, msg.deviceId, msg.ts));
+}
+/* kind: 'offer' | 'answer'. senderSdp/recipientSdp may be SDP text or a
+   bare fingerprint. For offers the recipient fingerprint is not known yet
+   and is bound later by the answer + hello proofs. */
+function signalAuth(secret, o) {
+  return authProof(secret, [o.kind, o.id, o.senderId, o.recipientId,
+    fingerprintOf(o.senderSdp), fingerprintOf(o.recipientSdp)]);
+}
+function signalAuthOk(secret, o) {
+  if (!o || !fingerprintOf(o.senderSdp)) return false;
+  if (o.kind === 'answer' && !fingerprintOf(o.recipientSdp)) return false;
+  return proofEquals(o.auth, signalAuth(secret, o));
+}
+function isValidChallenge(c) {
+  return typeof c === 'string' && /^[0-9a-f]{32,64}$/.test(c);
+}
+/* Prover side: answer the verifier's challenge. Verifier side: same fields
+   from its own viewpoint (sender = peer, recipient = me, senderSdp =
+   remote SDP, recipientSdp = local SDP, challenge = the one I sent). */
+function helloAuth(secret, o) {
+  return authProof(secret, ['hello', o.senderId, o.recipientId,
+    fingerprintOf(o.senderSdp), fingerprintOf(o.recipientSdp), o.challenge]);
+}
+function helloAuthOk(secret, o) {
+  if (!o || !isValidChallenge(o.challenge)) return false;
+  if (!fingerprintOf(o.senderSdp) || !fingerprintOf(o.recipientSdp)) return false;
+  return proofEquals(o.proof, helloAuth(secret, o));
+}
+/* Unpair propagation is only honoured on the authenticated saved link for
+   that exact peer. A room link (anyone with the code) or an unauthenticated
+   saved link can never delete a pairing. */
+function unpairMessageOk(o) {
+  return !!o && o.authenticated === true &&
+    (o.linkKind === 'iphone' || o.linkKind === 'saved') &&
+    isValidPeerId(o.entryPeerId) && o.msgDeviceId === o.entryPeerId;
+}
+/* Desktop-icon drop destination. A paired PC always wins. Without one, a
+   single authenticated iPhone may receive; with several connected the
+   drop is refused (ambiguous) so files never go to the wrong phone. */
+function dropTargetDecision(o) {
+  o = o || {};
+  if (o.hasPcPairing) return { target: 'paired', ambiguous: false };
+  if (o.roomReady) return { target: 'room', ambiguous: false };
+  const keys = Array.isArray(o.iphoneKeys) ? o.iphoneKeys : (Array.isArray(o.iphoneReadyKeys) ? o.iphoneReadyKeys : []);
+  if (keys.length === 1) return { target: keys[0], ambiguous: false };
+  if (keys.length > 1) return { target: null, ambiguous: true };
+  return { target: 'paired', ambiguous: false };
+}
+
 const ShunProtocol = {
   CHUNK_SIZE, ICE_CONFIG, BROKERS, ROOM_TTL_MS, PAIR_PRESENCE_MS, PAIR_PRESENCE_STALE_MS,
   RECV_WRITE_BATCH, ACK_TIMEOUT_MS, PAYLOAD_MAX_INPUT_CHARS, PAYLOAD_MAX_BYTES,
@@ -496,7 +748,13 @@ const ShunProtocol = {
   roomTopics, mqttEncodeVarint, mqttDecodeVarint, mqttUtf8, mqttPacket, mqttBuildConnect,
   mqttBuildSubscribe, mqttBuildPublish, mqttBuildPing, mqttBuildDisconnect, mqttParsePackets,
   createSha256, bytesToHex, sha256OfChunks, sha256HexOfString, randomHex, pairIdFromSecret,
-  pairTopics, isOfferer, parseFingerprint, verificationCode, chunkPlan, isPresenceFresh
+  pairTopics, isOfferer, parseFingerprint, verificationCode, chunkPlan, isPresenceFresh,
+  launchDecision, PAIRING_MAX_RECORDS, isValidPeerId, sanitizePairingRecord, makePairingRecord,
+  sanitizePairingList, upsertPairing, tryUpsertPairing, pairingListFull, removePairing, findPairing, savedLinkHelloOk,
+  createIphonePairingGate, shouldAcceptIphonePairRecord, acceptNativePairRecord,
+  AUTH_PRESENCE_WINDOW_MS, AUTH_TIMEOUT_MS, hmacSha256Hex, authProof, proofEquals, fingerprintOf,
+  presenceProof, presenceMessageOk, signalAuth, signalAuthOk, isValidChallenge,
+  helloAuth, helloAuthOk, unpairMessageOk, dropTargetDecision
 };
 if (typeof module !== 'undefined' && module.exports) module.exports = ShunProtocol;
 if (typeof window !== 'undefined') window.ShunProtocol = ShunProtocol;

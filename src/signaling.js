@@ -271,10 +271,18 @@
   }
 
   /* Paired-device connector: presence heartbeat on pair topics derived from
-     the pairing secret; deterministic offerer; auto-reconnect with backoff. */
+     the pairing secret; deterministic offerer; auto-reconnect with backoff.
+     Used for the PC<->PC pairing and for each remembered iPhone alike:
+     pass {deviceId, deviceName, pairing:{peerId,peerName,secret,pairId}}.
+     Presence, offer and answer all carry a secret-keyed HMAC proof (see
+     protocol.js): deviceId alone is public and spoofable, so nothing here
+     trusts it without the proof. The data-channel hello proof (app layer)
+     then gates all transfers. */
   class PairConnector {
     constructor(settings, hooks) {
-      this.settings = settings;
+      this.deviceId = settings.deviceId;
+      this.deviceName = settings.deviceName;
+      this.pairing = settings.pairing;
       this.hooks = hooks || {};
       this.stopped = false;
       this.link = null;
@@ -316,12 +324,12 @@
       this.setPeerOnline(false);
     }
     async _session() {
-      const pairing = this.settings.pairing;
+      const pairing = this.pairing;
       const topics = P.pairTopics(pairing.pairId);
-      const offerer = P.isOfferer(this.settings.deviceId, pairing.peerId);
+      const offerer = P.isOfferer(this.deviceId, pairing.peerId);
       let peerSeenAt = 0;
-      let offerSent = false;
-      let answered = false;
+      let offerSentAt = 0;
+      let answeredId = null;
       let dcOpened = false;
       // Meet on the first broker both sides can reach: try brokers in order,
       // listening briefly for peer presence on each.
@@ -339,10 +347,10 @@
             if (topic !== topics.presence) return;
             try {
               const m = JSON.parse(payload);
-              if (m.deviceId === pairing.peerId) { peerSeenAt = Date.now(); clearTimeout(to); resolve(true); }
+              if (P.presenceMessageOk(pairing, m)) { peerSeenAt = Date.now(); clearTimeout(to); resolve(true); }
             } catch (e) {}
           });
-          const beat = () => mqtt.publish(topics.presence, JSON.stringify({ deviceId: this.settings.deviceId, name: this.settings.deviceName, ts: Date.now() }));
+          const beat = () => { const ts = Date.now(); mqtt.publish(topics.presence, JSON.stringify({ deviceId: this.deviceId, name: this.deviceName, ts, auth: P.presenceProof(pairing.secret, this.deviceId, ts) })); };
           beat();
           this._timer(beat, P.PAIR_PRESENCE_MS);
         });
@@ -368,39 +376,52 @@
       if (offerer) link.createChannel();
       else link.pc.ondatachannel = e => link.attachChannel(e.channel);
       link.wireIce(payload => mqtt.publish(offerer ? topics.iceOfferer : topics.iceAnswerer, payload));
-      const sessionId = P.makeId();
+      let sessionId = P.makeId();
       mqtt.onMessage(async (topic, payload) => {
         try {
           if (topic === topics.presence) {
             const m = JSON.parse(payload);
-            if (m.deviceId === pairing.peerId) {
+            if (P.presenceMessageOk(pairing, m)) {
               peerSeenAt = Date.now();
               this.setPeerOnline(true);
-              if (offerer && !offerSent && !dcOpened) {
-                offerSent = true;
+              // Offer when the peer appears; re-offer if no answer/DC
+              // within 8s (e.g. the first offer was published before the
+              // peer subscribed, or the peer restarted its connector).
+              if (offerer && !dcOpened && (!offerSentAt || Date.now() - offerSentAt > 8000)) {
+                offerSentAt = Date.now();
+                sessionId = P.makeId();
                 const offer = await link.pc.createOffer();
                 await link.pc.setLocalDescription(offer);
-                const code = await P.encodePayload({ v: 1, kind: 'offer', id: sessionId, sdp: link.pc.localDescription.sdp, deviceId: this.settings.deviceId });
+                const sdp = link.pc.localDescription.sdp;
+                const auth = P.signalAuth(pairing.secret, { kind: 'offer', id: sessionId, senderId: this.deviceId, recipientId: pairing.peerId, senderSdp: sdp });
+                const code = await P.encodePayload({ v: 1, kind: 'offer', id: sessionId, sdp, deviceId: this.deviceId, auth });
                 mqtt.publish(topics.offer, code);
               }
             }
           } else if (topic === topics.answer && offerer) {
             const p = await P.decodePayload(payload);
-            if (p.kind === 'answer' && p.id === sessionId && !answered) {
-              answered = true;
+            // Answer must name the remembered peer AND prove the secret,
+            // bound to this session and both DTLS fingerprints.
+            if (p.kind === 'answer' && p.id === sessionId && answeredId !== p.id &&
+                p.deviceId === pairing.peerId &&
+                P.signalAuthOk(pairing.secret, { kind: 'answer', id: p.id, senderId: p.deviceId, recipientId: this.deviceId, senderSdp: p.sdp, recipientSdp: link.pc.localDescription && link.pc.localDescription.sdp, auth: p.auth })) {
+              answeredId = p.id;
               await link.pc.setRemoteDescription({ type: 'answer', sdp: p.sdp });
               await link.flushCandidates();
             }
           } else if (topic === topics.offer && !offerer) {
-            if (answered) return;
             const p = await P.decodePayload(payload);
             if (p.kind !== 'offer' || p.deviceId !== pairing.peerId) return;
-            answered = true;
+            if (!P.signalAuthOk(pairing.secret, { kind: 'offer', id: p.id, senderId: p.deviceId, recipientId: this.deviceId, senderSdp: p.sdp, auth: p.auth })) return;
+            if (answeredId === p.id) return; // same offer already answered
+            answeredId = p.id;
             await link.pc.setRemoteDescription({ type: 'offer', sdp: p.sdp });
             await link.flushCandidates();
             const answer = await link.pc.createAnswer();
             await link.pc.setLocalDescription(answer);
-            const code = await P.encodePayload({ v: 1, kind: 'answer', id: p.id, sdp: link.pc.localDescription.sdp, deviceId: this.settings.deviceId });
+            const sdp = link.pc.localDescription.sdp;
+            const auth = P.signalAuth(pairing.secret, { kind: 'answer', id: p.id, senderId: this.deviceId, recipientId: pairing.peerId, senderSdp: sdp, recipientSdp: p.sdp });
+            const code = await P.encodePayload({ v: 1, kind: 'answer', id: p.id, sdp, deviceId: this.deviceId, auth });
             mqtt.publish(topics.answer, code);
           } else if (topic === topics.iceAnswerer || topic === topics.iceOfferer) {
             await link.addRemoteCandidate(JSON.parse(payload));
@@ -408,7 +429,7 @@
         } catch (e) { if (this.hooks.onError) this.hooks.onError(e); }
       });
       // Presence heartbeat (also covers the broker-scan timer above).
-      const beat = () => { if (mqtt) mqtt.publish(topics.presence, JSON.stringify({ deviceId: this.settings.deviceId, name: this.settings.deviceName, ts: Date.now() })); };
+      const beat = () => { if (mqtt) { const ts = Date.now(); mqtt.publish(topics.presence, JSON.stringify({ deviceId: this.deviceId, name: this.deviceName, ts, auth: P.presenceProof(pairing.secret, this.deviceId, ts) })); } };
       beat();
       this._timer(beat, P.PAIR_PRESENCE_MS);
       // Session ends when the data channel closes after opening, or when the
@@ -419,7 +440,7 @@
           if (dcOpened && !link.open) { clearInterval(poll); resolve(); return; }
           if (!dcOpened && peerSeenAt && !P.isPresenceFresh(peerSeenAt, Date.now())) {
             this.setPeerOnline(false);
-            offerSent = false; answered = false;
+            offerSentAt = 0; answeredId = null;
           }
         }, 1000);
         this._timers.push(poll);

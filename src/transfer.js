@@ -27,12 +27,26 @@
       this.recvState = null;
       this.recvChain = Promise.resolve();
       this.sending = false;
+      // Saved links start untrusted: no file may be sent or received
+      // until the peer proves the pairing secret (hello challenge-
+      // response). Room links are explicitly attached as ready.
+      this.transferReady = false;
     }
-    attach(link, peerKind) {
+    attach(link, peerKind, transferReady) {
       this.link = link;
       this.peerKind = peerKind || 'paired';
+      this.transferReady = transferReady === true;
+    }
+    setTransferReady(ready) {
+      this.transferReady = ready === true;
+      if (!this.transferReady && this.recvState) {
+        const st = this.recvState;
+        this.recvState = null;
+        this.bridge.recvAbort(st.recvId).catch(() => {});
+      }
     }
     detach() {
+      this.transferReady = false;
       this.link = null;
       for (const id of Array.from(this.pendingAcks.keys())) this._resolveAck({ id, ok: false, reason: '接続が切れました' });
       if (this.recvState) {
@@ -55,6 +69,7 @@
       if (this.link) this.link.send(JSON.stringify(obj));
     }
     async sendFile(path) {
+      if (!this.transferReady) throw new Error('相手の本人確認が終わっていないため送れません');
       if (!this.link || !this.link.open) throw new Error('まだ接続できていません');
       if (this.sending) throw new Error('別のファイルを送信中です');
       this.sending = true;
@@ -94,9 +109,18 @@
       if (typeof data === 'string') {
         let msg;
         try { msg = JSON.parse(data); } catch (e) { return; }
-        if (msg.t === 'ack') { this._resolveAck(msg); return; }
-        if (msg.t === 'meta') { await this._onMeta(msg); return; }
-        if (msg.t === 'done') { await this._onDone(msg); return; }
+        if (msg.t === 'ack') { if (this.transferReady) this._resolveAck(msg); return; }
+        if (msg.t === 'meta') {
+          if (!this.transferReady) {
+            // Unauthenticated peer: never prompt, never write. Reject so a
+            // legitimate peer still waiting on auth sees why.
+            if (msg.id) this.sendControl({ t: 'ack', id: msg.id, ok: false, reason: '本人確認が終わっていないため受け取れません' });
+            if (this.hooks.log) this.hooks.log('本人確認前の相手からのファイルを受け取りませんでした');
+            return;
+          }
+          await this._onMeta(msg); return;
+        }
+        if (msg.t === 'done') { if (this.transferReady) await this._onDone(msg); return; }
         if (msg.t && msg.t.indexOf('sync-') === 0) {
           // Web-app folder-sync control messages: not handled in Phase 1.
           // File transfers still work; sync rounds are a Phase 2 feature.
@@ -106,7 +130,8 @@
         if (this.hooks.onControl) this.hooks.onControl(msg, this.link);
         return;
       }
-      // Binary chunk
+      // Binary chunk: dropped entirely until authenticated.
+      if (!this.transferReady) return;
       const chunk = data instanceof Uint8Array ? data : new Uint8Array(data);
       await this._onChunk(chunk);
     }

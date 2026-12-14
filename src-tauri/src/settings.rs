@@ -27,6 +27,10 @@ pub struct Settings {
     pub paused: bool,
     #[serde(default)]
     pub pairing: Option<Pairing>,
+    /// Remembered iPhones (QR-less reconnect). Separate from the single
+    /// PC<->PC `pairing` above so existing pairings are never disturbed.
+    #[serde(default)]
+    pub iphone_pairings: Vec<Pairing>,
 }
 
 fn default_receive_mode() -> String {
@@ -46,6 +50,7 @@ impl Default for Settings {
             autostart: true,
             paused: false,
             pairing: None,
+            iphone_pairings: Vec::new(),
         }
     }
 }
@@ -118,6 +123,12 @@ mod tests {
                 secret: "00".into(),
                 pair_id: "11".into(),
             }),
+            iphone_pairings: vec![Pairing {
+                peer_id: "iphone-1".into(),
+                peer_name: "iPhone".into(),
+                secret: "22".into(),
+                pair_id: "33".into(),
+            }],
         };
         let text = serde_json::to_string(&s).unwrap();
         assert!(text.contains("\"deviceId\""));
@@ -125,6 +136,9 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!(back.device_name, "編集PC");
         assert_eq!(back.pairing.unwrap().peer_name, "作業PC");
+        assert!(text.contains("\"iphonePairings\""));
+        assert_eq!(back.iphone_pairings.len(), 1);
+        assert_eq!(back.iphone_pairings[0].peer_id, "iphone-1");
     }
 
     #[test]
@@ -133,6 +147,17 @@ mod tests {
         assert_eq!(s.receive_mode, "paired-auto");
         assert!(s.autostart);
         assert!(s.pairing.is_none());
+        assert!(s.iphone_pairings.is_empty());
+    }
+
+    #[test]
+    fn old_settings_without_iphone_pairings_still_load() {
+        // Settings written by v0.1.0 have no iphonePairings field; the
+        // existing PC pairing must survive the upgrade untouched.
+        let old = r#"{"deviceId":"abc","deviceName":"編集PC","saveFolder":"C:\\x","receiveMode":"paired-auto","autostart":true,"paused":false,"pairing":{"peerId":"def","peerName":"作業PC","secret":"00","pairId":"11"}}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.pairing.unwrap().peer_name, "作業PC");
+        assert!(s.iphone_pairings.is_empty());
     }
 
     #[test]
@@ -158,6 +183,12 @@ mod tests {
                 secret: "secret".into(),
                 pair_id: "pair-1".into(),
             }),
+            iphone_pairings: vec![Pairing {
+                peer_id: "iphone-1".into(),
+                peer_name: "iPhone".into(),
+                secret: "secret2".into(),
+                pair_id: "pair-2".into(),
+            }],
             ..Settings::default()
         };
         save_settings(&config_dir, &settings).unwrap();
@@ -173,6 +204,7 @@ mod tests {
         assert!(reset.device_name.is_empty());
         assert!(reset.save_folder.is_empty());
         assert!(reset.pairing.is_none());
+        assert!(reset.iphone_pairings.is_empty());
         assert!(!reset.autostart);
 
         // Clearing again (nothing left) is not an error.

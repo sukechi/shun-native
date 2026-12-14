@@ -92,7 +92,7 @@ function wireEngine(bridge, hooks) {
   const engine = new TransferEngine(bridge, hooks || {});
   const a = new MockLink(); const b = new MockLink();
   a.peer = b; b.peer = a;
-  engine.attach(a, 'room');
+  engine.attach(a, 'room', true);
   a.onmessage = data => engine.onMessage(data);
   return { engine, engineLink: a, peerLink: b };
 }
@@ -174,6 +174,34 @@ await check('receive confirmation refusal sends negative ack', async () => {
   assert.equal(ackMsg.t, 'ack');
   assert.equal(ackMsg.ok, false);
   void engine;
+});
+
+await check('unauthenticated saved link: send refused, receive never saved', async () => {
+  const bridge = mockBridge({ '/tmp/secret.mov': Buffer.from('secret') });
+  const engine = new TransferEngine(bridge, {});
+  const a = new MockLink(); const b = new MockLink();
+  a.peer = b; b.peer = a;
+  engine.attach(a, 'paired', false); // saved link, hello proof not yet verified
+  a.onmessage = data => engine.onMessage(data);
+  await assert.rejects(() => engine.sendFile('/tmp/secret.mov'), /本人確認/);
+  let ackMsg = null;
+  b.onmessage = data => { if (typeof data === 'string') ackMsg = JSON.parse(data); };
+  const data = Buffer.from('evil');
+  const id = P.makeId();
+  b.send(JSON.stringify({ t: 'meta', id, name: 'evil.bin', size: data.length, type: '', sha256: sha256hex(data) }));
+  b.send(data);
+  b.send(JSON.stringify({ t: 'done', id }));
+  await new Promise(r => setTimeout(r, 80));
+  assert.equal(ackMsg && ackMsg.ok, false);
+  assert.deepEqual(bridge.saved, {});
+  // After the proof verifies, the same engine receives normally.
+  engine.setTransferReady(true);
+  const id2 = P.makeId();
+  b.send(JSON.stringify({ t: 'meta', id: id2, name: 'ok.bin', size: data.length, type: '', sha256: sha256hex(data) }));
+  b.send(data);
+  b.send(JSON.stringify({ t: 'done', id: id2 }));
+  await new Promise(r => setTimeout(r, 80));
+  assert.deepEqual(bridge.saved['ok.bin'], data);
 });
 
 console.log(passed + ' checks passed');

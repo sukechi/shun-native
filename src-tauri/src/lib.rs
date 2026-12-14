@@ -69,6 +69,34 @@ fn open_folder(path: &str) {
     }
 }
 
+fn setup_complete(settings: &Settings) -> bool {
+    !settings.device_name.trim().is_empty() && !settings.save_folder.trim().is_empty()
+}
+
+/// Argument the autostart registration passes so a login launch can be
+/// told apart from a manual launch.
+const AUTOSTART_ARG: &str = "--autostart";
+
+fn is_autostart_launch(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == AUTOSTART_ARG)
+}
+
+/// Window visibility decision (mirrors protocol.js launchDecision):
+/// - Autostart (login) launch: stay in the tray, never open the window.
+/// - Drop (existing paths in argv): never show the window when setup is
+///   complete; the resident process queues/sends silently and reports via
+///   toast/tray. Only an unfinished first-run setup may show it.
+/// - Plain manual launch (no paths): open the window as before.
+fn should_show_window(has_paths: bool, setup_done: bool, autostart: bool) -> bool {
+    if autostart {
+        false
+    } else if has_paths {
+        !setup_done
+    } else {
+        true
+    }
+}
+
 fn existing_paths_from_args(args: &[String]) -> Vec<String> {
     args.iter()
         .skip(1)
@@ -449,18 +477,38 @@ fn build_tray(app: &AppHandle, paused: bool) -> tauri::Result<()> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // Desktop-icon drop: hand the paths to the resident process and
+            // send silently. The window is NOT shown (progress/result go to
+            // Windows notifications + tray). Only a plain relaunch with no
+            // paths brings the window up.
             let paths = existing_paths_from_args(&argv);
             if !paths.is_empty() {
                 if let Some(state) = app.try_state::<AppState>() {
                     state.pending_paths.lock().unwrap().extend(paths.clone());
+                    log_line(
+                        &state.log_path,
+                        &format!("アイコンへのドロップを受け取りました（{}件、ウィンドウは開きません）", paths.len()),
+                    );
                 }
                 let _ = app.emit("drop-paths", json!({ "paths": paths }));
+                // Only an unfinished first-run setup may surface the window
+                // on a drop (same decision as a cold start).
+                let setup_done = app
+                    .try_state::<AppState>()
+                    .map(|state| setup_complete(&state.settings.lock().unwrap()))
+                    .unwrap_or(true);
+                if should_show_window(true, setup_done, false) {
+                    show_main_window(app);
+                }
+            } else if !is_autostart_launch(&argv) {
+                // Plain relaunch brings the window up; an autostart
+                // relaunch stays in the tray.
+                show_main_window(app);
             }
-            show_main_window(app);
         }))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            None,
+            Some(vec![AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -476,8 +524,11 @@ pub fn run() {
             }));
             let settings = settings::load_settings(&config_dir);
             let paused = settings.paused;
+            let setup_done = setup_complete(&settings);
             let args: Vec<String> = std::env::args().collect();
             let pending = existing_paths_from_args(&args);
+            let autostart = is_autostart_launch(&args);
+            let show_window = should_show_window(!pending.is_empty(), setup_done, autostart);
             app.manage(AppState {
                 settings: Mutex::new(settings),
                 config_dir,
@@ -489,6 +540,13 @@ pub fn run() {
                 pause_item: Mutex::new(None),
             });
             build_tray(app.handle(), paused)?;
+            // The window starts hidden (tauri.conf.json visible:false) so a
+            // drop on the icon while the app was not running stays in the
+            // tray and sends silently, and an autostart (login) launch
+            // stays in the tray too. Plain manual launches show it here.
+            if show_window {
+                show_main_window(app.handle());
+            }
             log_line(&log_path, "シュン転送を起動しました");
             Ok(())
         })
@@ -530,4 +588,70 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_never_shows_window_when_setup_complete() {
+        assert!(!should_show_window(true, true, false));
+    }
+
+    #[test]
+    fn drop_shows_setup_only_when_unfinished() {
+        assert!(should_show_window(true, false, false));
+    }
+
+    #[test]
+    fn plain_launch_shows_window() {
+        assert!(should_show_window(false, true, false));
+        assert!(should_show_window(false, false, false));
+    }
+
+    #[test]
+    fn autostart_launch_stays_in_tray() {
+        assert!(!should_show_window(false, true, true));
+        assert!(!should_show_window(false, false, true));
+        assert!(!should_show_window(true, true, true));
+        let args = vec!["shun-transfer.exe".to_string(), "--autostart".to_string()];
+        assert!(is_autostart_launch(&args));
+        let args = vec!["shun-transfer.exe".to_string()];
+        assert!(!is_autostart_launch(&args));
+        // The flag is filtered out of drop paths.
+        assert!(existing_paths_from_args(&vec![
+            "shun-transfer.exe".to_string(),
+            "--autostart".to_string(),
+        ])
+        .is_empty());
+    }
+
+    #[test]
+    fn setup_complete_needs_name_and_folder() {
+        let mut s = Settings::default();
+        assert!(!setup_complete(&s));
+        s.device_name = "編集PC".into();
+        assert!(!setup_complete(&s));
+        s.save_folder = "C:\\Users\\x\\シュン転送".into();
+        assert!(setup_complete(&s));
+    }
+
+    #[test]
+    fn existing_paths_filters_flags_and_missing_files() {
+        let dir = std::env::temp_dir().join(format!("shun-native-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("素材.mov");
+        std::fs::write(&file, b"x").unwrap();
+        let args = vec![
+            "shun-transfer.exe".to_string(),
+            "--flag".to_string(),
+            file.to_string_lossy().to_string(),
+            dir.join("missing.mov").to_string_lossy().to_string(),
+        ];
+        let paths = existing_paths_from_args(&args);
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].ends_with("素材.mov"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
