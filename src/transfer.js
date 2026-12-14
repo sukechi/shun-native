@@ -80,16 +80,57 @@
         this.link.send(JSON.stringify({ t: 'meta', id, name: info.name, size: info.size, type: info.type || '', sha256: info.sha256 || '' }));
         let sent = 0;
         const startedAt = Date.now();
+        // Progress hooks drive DOM updates: throttle to ~4/s, but always
+        // report the start (hash phase above) and the final byte count.
+        let lastProgressAt = 0;
+        const emitProgress = force => {
+          if (!this.hooks.onSendProgress) return;
+          const now = Date.now();
+          if (!force && now - lastProgressAt < P.PROGRESS_INTERVAL_MS) return;
+          lastProgressAt = now;
+          this.hooks.onSendProgress({ path, name: info.name, sent, size: info.size, phase: 'send', startedAt });
+        };
         if (info.size === 0) this.link.send(new Uint8Array(0));
-        for (const step of P.chunkPlan(info.size)) {
-          if (step.length === 0) continue;
-          await this.link.waitDrain();
-          if (!this.link.open) throw new Error('送信中に接続が切れました');
-          const chunk = await this.bridge.readChunk(path, step.offset, step.length);
-          this.link.send(chunk);
-          sent += chunk.length;
-          if (this.hooks.onSendProgress) this.hooks.onSendProgress({ path, name: info.name, sent, size: info.size, phase: 'send', startedAt });
+        // Message size follows the peer's SCTP limit (16KB..256KB via
+        // PeerLink.maxChunkSize). A link without that method gets the
+        // conservative legacy 16KB.
+        const rawChunk = (typeof this.link.maxChunkSize === 'function') ? this.link.maxChunkSize() : P.CHUNK_SIZE;
+        const chunkSize = (typeof rawChunk === 'number' && Number.isFinite(rawChunk) && rawChunk > 0)
+          ? Math.min(P.SEND_CHUNK_MAX, Math.max(1, Math.floor(rawChunk))) : P.CHUNK_SIZE;
+        // Read 1MB per bridge (Tauri IPC) round-trip and split locally.
+        // The next block is prefetched while the current one is being
+        // sent, so disk/IPC latency overlaps the network instead of
+        // serialising with it. At most two blocks (~2MB) are held.
+        const startRead = offset => {
+          const length = Math.min(P.SEND_READ_BLOCK_SIZE, info.size - offset);
+          const promise = this.bridge.readChunk(path, offset, length);
+          // Guard against an unhandled rejection if we abort (disconnect)
+          // before this prefetch is awaited; awaiting it still throws.
+          if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+          return promise;
+        };
+        let offset = 0;
+        let pendingRead = info.size > 0 ? startRead(0) : null;
+        while (offset < info.size) {
+          const read = await pendingRead;
+          pendingRead = null;
+          const block = read instanceof Uint8Array ? read : new Uint8Array(read);
+          if (!block.length) throw new Error('ファイルが途中で読み取れなくなりました');
+          // Never send past the declared size, whatever the bridge gave.
+          const usable = Math.min(block.length, info.size - offset);
+          const nextOffset = offset + usable;
+          if (nextOffset < info.size) pendingRead = startRead(nextOffset);
+          for (let pos = 0; pos < usable; pos += chunkSize) {
+            await this.link.waitDrain();
+            if (!this.link.open) throw new Error('送信中に接続が切れました');
+            const chunk = block.subarray(pos, Math.min(usable, pos + chunkSize));
+            this.link.send(chunk);
+            sent += chunk.length;
+            emitProgress(false);
+          }
+          offset = nextOffset;
         }
+        emitProgress(true);
         const ackPromise = this._waitAck(id, P.ACK_TIMEOUT_MS);
         this.link.send(JSON.stringify({ t: 'done', id }));
         const ack = await ackPromise;
@@ -164,7 +205,7 @@
         return;
       }
       this.recvState = {
-        meta, recvId, received: 0, startedAt: Date.now(),
+        meta, recvId, received: 0, startedAt: Date.now(), lastProgressAt: Date.now(),
         batch: [], batchBytes: 0, failed: false
       };
       if (this.hooks.onRecvProgress) this.hooks.onRecvProgress({ meta, received: 0 });
@@ -202,12 +243,19 @@
           return;
         }
       }
-      if (this.hooks.onRecvProgress) this.hooks.onRecvProgress({ meta: st.meta, received: st.received, startedAt: st.startedAt });
+      // Throttle DOM-driving progress hooks to ~4/s; the start (meta)
+      // and the final count (_onDone) are always reported.
+      const now = Date.now();
+      if (this.hooks.onRecvProgress && now - (st.lastProgressAt || 0) >= P.PROGRESS_INTERVAL_MS) {
+        st.lastProgressAt = now;
+        this.hooks.onRecvProgress({ meta: st.meta, received: st.received, startedAt: st.startedAt });
+      }
     }
     async _onDone(msg) {
       const st = this.recvState;
       if (!st || st.meta.id !== msg.id) return;
       this.recvState = null;
+      if (this.hooks.onRecvProgress) this.hooks.onRecvProgress({ meta: st.meta, received: st.received, startedAt: st.startedAt });
       const meta = st.meta;
       let finish;
       try {

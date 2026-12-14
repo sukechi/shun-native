@@ -1,4 +1,4 @@
-/* Shun Transfer native app coordinator (v0.2.0).
+/* Shun Transfer native app coordinator (v0.2.1).
    Links: paired PC / each remembered iPhone / one-time QR room each get
    their own TransferEngine, and the send queue is addressed per target, so
    a file dropped for the paired PC can never leak to a connected iPhone
@@ -54,6 +54,18 @@
     if (document.visibilityState === 'hidden') B.notify(title, body).catch(() => {});
   }
 
+  /* Short route suffix for the peer status / tray: a TURN relay is the
+     usual reason a same-room transfer crawls, so name it plainly. */
+  function routeSuffix() {
+    const paired = links.get('paired');
+    const entry = (paired && paired.link.open && paired.route)
+      ? paired
+      : Array.from(links.values()).find(e => e.link.open && e.route);
+    if (!entry) return '';
+    if (entry.route === 'direct') return '（直接）';
+    if (entry.route === 'relay') return '（中継・遅くなる場合があります）';
+    return '';
+  }
   function refreshPeerStatus() {
     const iphoneOnline = Array.from(iphoneConnectors.values()).filter(c => c.online).length;
     let state = 'offline';
@@ -61,8 +73,8 @@
     if (busyLabel) { state = 'busy'; text = busyLabel; }
     else if (settings && settings.pairing) {
       state = pairOnline ? 'online' : 'offline';
-      text = (pairOnline ? '相手オンライン: ' : '相手オフライン: ') + settings.pairing.peerName;
-    } else if (links.size) { state = 'online'; text = '接続中'; }
+      text = (pairOnline ? '相手オンライン: ' : '相手オフライン: ') + settings.pairing.peerName + (pairOnline ? routeSuffix() : '');
+    } else if (links.size) { state = 'online'; text = '接続中' + routeSuffix(); }
     else text = 'ペアリングされていません';
     if (iphoneOnline) text += '／iPhone接続中 ' + iphoneOnline + '台';
     if (sendQueue.length) text += '（送信待ち ' + sendQueue.length + '件）';
@@ -124,6 +136,7 @@
     const entry = {
       key, link, kind, peerId: peerId || '', peerName: peerName || '相手', engine: null,
       record: saved ? (record || null) : null,
+      route: '',
       transferReady: !saved,
       authChallenge: saved ? P.randomHex(16) : null,
       authTimer: null
@@ -153,7 +166,29 @@
       if (prevClose) prevClose(l);
     };
     refreshPeerStatus();
+    probeConnectionRoute(key, entry);
     return entry;
+  }
+  /* After the channel opens, ask WebRTC whether the selected ICE pair is
+     direct or via a TURN relay and show it in the peer status / tray.
+     Stats can lag the open event, so retry briefly while unknown. */
+  function probeConnectionRoute(key, entry) {
+    if (!entry.link || typeof entry.link.connectionRoute !== 'function') return;
+    let attempts = 0;
+    const probe = async () => {
+      if (links.get(key) !== entry || !entry.link.open) return;
+      attempts++;
+      const route = await entry.link.connectionRoute().catch(() => 'unknown');
+      if (links.get(key) !== entry || !entry.link.open) return;
+      if (route === 'direct' || route === 'relay') {
+        entry.route = route;
+        log(entry.peerName + ' との接続経路: ' + (route === 'direct' ? '直接' : '中継（遅くなる場合があります）'));
+        refreshPeerStatus();
+      } else if (attempts < 4) {
+        setTimeout(probe, 1000);
+      }
+    };
+    probe();
   }
   function unregisterLink(key, silent) {
     const entry = links.get(key);

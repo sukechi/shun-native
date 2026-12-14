@@ -79,7 +79,7 @@
     attachChannel(channel) {
       this.dc = channel;
       this.dc.binaryType = 'arraybuffer';
-      this.dc.bufferedAmountLowThreshold = 262144;
+      this.dc.bufferedAmountLowThreshold = P.BUFFERED_AMOUNT_LOW;
       this.dc.onopen = () => { if (this.hooks.onOpen) this.hooks.onOpen(this); };
       this.dc.onclose = () => { if (this.hooks.onClose) this.hooks.onClose(this); };
       this.dc.onmessage = ev => { if (this.hooks.onMessage) this.hooks.onMessage(ev.data, this); };
@@ -107,12 +107,41 @@
       return false;
     }
     get open() { return !!(this.dc && this.dc.readyState === 'open'); }
+    /* Largest data-channel message this peer accepts, derived from the
+       SCTP transport limit (64KB fallback when unavailable). */
+    maxChunkSize() {
+      const max = this.pc && this.pc.sctp ? this.pc.sctp.maxMessageSize : undefined;
+      return P.sendChunkSize(max);
+    }
+    /* 'direct' | 'relay' | 'unknown' for the selected ICE pair, so the UI
+       can warn when traffic goes through a TURN relay (much slower). */
+    async connectionRoute() {
+      if (!this.pc || typeof this.pc.getStats !== 'function') return 'unknown';
+      try { return P.routeFromStats(await this.pc.getStats()); }
+      catch (e) { return 'unknown'; }
+    }
+    /* Flow control with hysteresis: pause above BUFFERED_AMOUNT_HIGH
+       (4MB queued) until bufferedamountlow fires at BUFFERED_AMOUNT_LOW
+       (1MB), so the SCTP pipe stays full instead of draining to empty
+       between small chunks. The 250ms timeout is a safety re-check. */
     async waitDrain() {
       if (!this.dc) return;
-      while (this.dc.bufferedAmount > 1048576 && this.dc.readyState === 'open') {
+      while (this.dc.bufferedAmount > P.BUFFERED_AMOUNT_HIGH && this.dc.readyState === 'open') {
         await new Promise(resolve => {
-          const to = setTimeout(resolve, 250);
-          this.dc.addEventListener('bufferedamountlow', function h() { clearTimeout(to); resolve(); }, { once: true });
+          let settled = false;
+          const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(to);
+            if (this.dc && typeof this.dc.removeEventListener === 'function') {
+              this.dc.removeEventListener('bufferedamountlow', done);
+            }
+            resolve();
+          };
+          const to = setTimeout(done, 250);
+          if (typeof this.dc.addEventListener === 'function') {
+            this.dc.addEventListener('bufferedamountlow', done, { once: true });
+          }
         });
       }
     }

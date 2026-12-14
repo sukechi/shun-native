@@ -384,6 +384,64 @@ function sha256OfChunks(chunks) {
 
 const CHUNK_SIZE = 16384;
 
+/* ---- Transfer speed tuning (v0.2.1) ----
+   The wire format is unchanged (meta -> binary -> done -> ack) and the
+   receiver is chunk-size independent, so the sender may use larger data
+   channel messages up to the peer's SCTP limit. Never exceed that limit:
+   an oversized message is dropped / closes the channel on some stacks. */
+const SEND_CHUNK_MIN = 16 * 1024;
+const SEND_CHUNK_MAX = 256 * 1024;
+const SEND_CHUNK_DEFAULT = 64 * 1024; // when sctp.maxMessageSize is unavailable
+const SEND_READ_BLOCK_SIZE = 1024 * 1024; // one bridge read per MiB, split locally
+const BUFFERED_AMOUNT_LOW = 1024 * 1024; // bufferedAmountLowThreshold
+const BUFFERED_AMOUNT_HIGH = 4 * 1024 * 1024; // waitDrain pauses above this
+const PROGRESS_INTERVAL_MS = 250;
+
+/* Pick the data-channel message size from RTCSctpTransport.maxMessageSize.
+   Unknown / invalid limits fall back to 64KB (safe on every current stack);
+   a known limit is honoured even below the usual 16KB floor, because
+   exceeding the peer's limit is never safe. Capped at 256KB: beyond that
+   SCTP fragmentation gains nothing and one lost packet stalls more data. */
+function sendChunkSize(maxMessageSize) {
+  if (maxMessageSize === Infinity) return SEND_CHUNK_MAX; // no peer limit
+  if (typeof maxMessageSize !== 'number' || !Number.isFinite(maxMessageSize) || maxMessageSize <= 0) {
+    return SEND_CHUNK_DEFAULT;
+  }
+  return Math.min(SEND_CHUNK_MAX, Math.max(1, Math.floor(maxMessageSize)));
+}
+
+/* Classify the selected ICE candidate pair from an RTCStatsReport.
+   Accepts the report itself (Map-like, values()), an array of stat
+   objects, or a plain object of them, so it is unit-testable.
+   Returns 'relay' when either selected candidate is a TURN relay,
+   'direct' when both selected candidates are known non-relay, and
+   'unknown' when the selected pair cannot be determined. */
+function routeFromStats(reports) {
+  if (!reports) return 'unknown';
+  let list;
+  try {
+    if (typeof reports.values === 'function') list = Array.from(reports.values());
+    else if (Array.isArray(reports)) list = reports;
+    else list = Object.values(reports);
+  } catch (e) { return 'unknown'; }
+  const byId = new Map();
+  for (const r of list) if (r && r.id) byId.set(r.id, r);
+  const pairs = list.filter(r => r && r.type === 'candidate-pair' && r.state === 'succeeded');
+  let pair = pairs.find(r => r.selected === true) || pairs.find(r => r.nominated === true) || null;
+  if (!pair) {
+    // Some stacks only expose the choice on the transport report.
+    const transport = list.find(r => r && r.type === 'transport' && r.selectedCandidatePairId);
+    if (transport) pair = pairs.find(r => r.id === transport.selectedCandidatePairId) || null;
+  }
+  if (!pair) return 'unknown';
+  const local = byId.get(pair.localCandidateId);
+  const remote = byId.get(pair.remoteCandidateId);
+  const types = [local, remote].map(c => c && c.candidateType);
+  if (types.indexOf('relay') >= 0) return 'relay';
+  if (types[0] && types[1]) return 'direct';
+  return 'unknown';
+}
+
 const ICE_CONFIG = {
   iceServers: [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
@@ -428,7 +486,7 @@ function progressSuffix(doneBytes, totalBytes, startedAt) {
 const ROOM_TTL_MS = 5 * 60 * 1000;
 const PAIR_PRESENCE_MS = 5000;
 const PAIR_PRESENCE_STALE_MS = 20000;
-const RECV_WRITE_BATCH = 256 * 1024;
+const RECV_WRITE_BATCH = 1024 * 1024;
 const ACK_TIMEOUT_MS = 180000;
 
 function randomHex(bytes) {
@@ -740,7 +798,9 @@ function dropTargetDecision(o) {
 }
 
 const ShunProtocol = {
-  CHUNK_SIZE, ICE_CONFIG, BROKERS, ROOM_TTL_MS, PAIR_PRESENCE_MS, PAIR_PRESENCE_STALE_MS,
+  CHUNK_SIZE, SEND_CHUNK_MIN, SEND_CHUNK_MAX, SEND_CHUNK_DEFAULT, SEND_READ_BLOCK_SIZE,
+  BUFFERED_AMOUNT_LOW, BUFFERED_AMOUNT_HIGH, PROGRESS_INTERVAL_MS, sendChunkSize, routeFromStats,
+  ICE_CONFIG, BROKERS, ROOM_TTL_MS, PAIR_PRESENCE_MS, PAIR_PRESENCE_STALE_MS,
   RECV_WRITE_BATCH, ACK_TIMEOUT_MS, PAYLOAD_MAX_INPUT_CHARS, PAYLOAD_MAX_BYTES,
   bytesToB64url, b64urlToBytes, encodePayload, decodePayload, splitChunks, joinChunks,
   formatBytes, formatSpeed, formatEta, progressSuffix, validateMeta, sanitizeFileName,
