@@ -105,12 +105,12 @@ await check('pairing derivations are stable and symmetric', () => {
   assert.equal(t.presence, 'shun-pair/' + id1 + '/presence');
 });
 
-await check('verification code is symmetric and 6 digits', () => {
+await check('verification code is symmetric and 10 digits', () => {
   const sdpA = 'v=0\r\na=fingerprint:sha-256 11:22:33:44\r\n';
   const sdpB = 'v=0\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\n';
   const c1 = P.verificationCode(sdpA, sdpB);
   const c2 = P.verificationCode(sdpB, sdpA);
-  assert.match(c1, /^[0-9]{6}$/);
+  assert.match(c1, /^[0-9]{10}$/);
   assert.equal(c1, c2);
   assert.equal(P.verificationCode('no fingerprint', sdpB), '');
   assert.equal(P.parseFingerprint(sdpA), '11223344');

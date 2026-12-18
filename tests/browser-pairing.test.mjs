@@ -10,7 +10,8 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const P = require('../src/protocol.js');
-const htmlPath = process.env.HOME + '/workspace/proactivity/2026-12-14-shun-pairing/index.html';
+const htmlPath = process.env.SHUN_BROWSER_HTML || new URL('../../shun-transfer-browser/index.html', import.meta.url).pathname;
+if (!fs.existsSync(htmlPath)) { console.log('skip - browser index.html not found at ' + htmlPath); process.exit(0); }
 const html = fs.readFileSync(htmlPath, 'utf8');
 const script = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n;\n');
 new vm.Script(script); // syntax check
