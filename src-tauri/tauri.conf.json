@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "app": {
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src 'self' ipc: http://ipc.localhost wss://mqtt.eclipseprojects.io:443 wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081"
     },
     "windows": [
       {
@@ -12,8 +12,8 @@
         "minHeight": 520,
         "minWidth": 420,
         "title": "シュン転送",
-        "width": 560,
-        "visible": false
+        "visible": false,
+        "width": 560
       }
     ],
     "withGlobalTauri": true
@@ -44,5 +44,5 @@
   },
   "identifier": "jp.sukechi.shuntransfer",
   "productName": "シュン転送",
-  "version": "0.2.1"
+  "version": "0.2.2"
 }
