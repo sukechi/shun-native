@@ -23,6 +23,10 @@ jobs:
         run: node tests/transfer.test.mjs
       - name: Pairing / drop-launch tests
         run: node tests/pairing.test.mjs
+      - name: Browser pairing tests
+        run: node tests/browser-pairing.test.mjs
+      - name: Transfer speed tests
+        run: node tests/speed.test.mjs
       - name: Frontend syntax check
         run: |
           for f in src/*.js src/vendor/*.js; do node --check "$f"; done
