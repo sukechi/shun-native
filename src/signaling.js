@@ -363,15 +363,17 @@
       // Meet on the first broker both sides can reach: try brokers in order,
       // listening briefly for peer presence on each.
       let mqtt = null;
+      let firstReachable = null;
+      const sessionStartedAt = Date.now();
       for (const brokerUrl of P.BROKERS) {
-        if (this.stopped) return;
+        if (this.stopped) { if (firstReachable) firstReachable.close(); return; }
         const cand = new MqttClient();
         try { await cand.connect([brokerUrl]); } catch (e) { continue; }
-        mqtt = cand;
-        this.mqtt = mqtt;
-        mqtt.subscribe([topics.presence, offerer ? topics.answer : topics.offer, offerer ? topics.iceAnswerer : topics.iceOfferer, topics.ctrl]);
+        cand.subscribe([topics.presence, offerer ? topics.answer : topics.offer, offerer ? topics.iceAnswerer : topics.iceOfferer, topics.ctrl]);
         const found = await new Promise(resolve => {
-          const to = setTimeout(() => resolve(false), 4000);
+          // Presence beats every 5s: listen a little longer than one beat.
+          const to = setTimeout(() => resolve(false), 6500);
+          const mqtt = cand;
           mqtt.onMessage((topic, payload) => {
             if (topic !== topics.presence) return;
             try {
@@ -383,12 +385,18 @@
           beat();
           this._timer(beat, P.PAIR_PRESENCE_MS);
         });
-        if (found) break;
-        // Peer not on this broker (yet). Stay on the first reachable broker
-        // and keep beating; the peer does the same scan and will meet us.
-        break;
+        if (this.stopped) { cand.close(); if (firstReachable) firstReachable.close(); return; }
+        if (found) { mqtt = cand; break; }
+        // Peer not on this broker: remember the first reachable one as the
+        // fallback and keep scanning the others. If the peer is on a
+        // different broker we meet it there; otherwise we sit on the
+        // fallback and rescan when the session restarts (see poll below).
+        if (!firstReachable) firstReachable = cand; else cand.close();
       }
+      if (mqtt && firstReachable) firstReachable.close();
+      if (!mqtt) mqtt = firstReachable;
       if (!mqtt) throw new Error('中継サーバーに接続できませんでした');
+      this.mqtt = mqtt;
       const link = new PeerLink({
         onOpen: l => {
           dcOpened = true;
@@ -399,8 +407,17 @@
         },
         onClose: () => { /* session promise resolves via poll below */ },
         onMessage: (data, l) => { if (this.hooks.onMessage) this.hooks.onMessage(data, l); },
-        onState: s => { if (this.hooks.onState) this.hooks.onState(s); }
+        onState: s => {
+          if (s === 'failed' && !dcOpened) iceFailed = true;
+          if (this.hooks.onState) this.hooks.onState(s);
+        }
       });
+      // The broker connection can drop before the peer ever connects
+      // (public brokers restart / time out idle clients). Without this the
+      // session would poll forever on a dead socket and never reconnect.
+      let iceFailed = false;
+      let brokerLost = false;
+      mqtt.onClose = () => { if (!dcOpened && !this.stopped) brokerLost = true; };
       this.link = link;
       if (offerer) link.createChannel();
       else link.pc.ondatachannel = e => link.attachChannel(e.channel);
@@ -467,6 +484,12 @@
         const poll = setInterval(() => {
           if (this.stopped) { clearInterval(poll); resolve(); return; }
           if (dcOpened && !link.open) { clearInterval(poll); resolve(); return; }
+          // Restart (new broker scan + fresh PeerConnection) when the
+          // broker dropped, ICE failed, or no peer has shown up for a while.
+          if (!dcOpened && (brokerLost || iceFailed ||
+              Date.now() - Math.max(peerSeenAt, sessionStartedAt) > 60000)) {
+            clearInterval(poll); resolve(); return;
+          }
           if (!dcOpened && peerSeenAt && !P.isPresenceFresh(peerSeenAt, Date.now())) {
             this.setPeerOnline(false);
             offerSentAt = 0; answeredId = null;

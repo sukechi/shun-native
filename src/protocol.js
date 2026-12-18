@@ -116,7 +116,9 @@ function syncValidateRelPath(p) {
 }
 
 function sanitizeFileName(name) {
-  let n = String(name == null ? '' : name).replace(/[\/\\:*?"<>|\u0000-\u001f]/g, '_').trim();
+  // Bidi controls (U+202E etc.) are replaced too: they make
+  // "photo<RLO>gpj.exe" display as a .jpg.
+  let n = String(name == null ? '' : name).replace(/[\/\\:*?"<>|\u0000-\u001f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '_').trim();
   n = n.replace(/[. ]+$/, '');
   if (!n || n === '.' || n === '..') n = 'file';
   const stem = n.split('.')[0].toUpperCase();
@@ -531,8 +533,10 @@ function verificationCode(localSdp, remoteSdp) {
   if (!a || !b) return '';
   const pair = [a, b].sort().join(':');
   const hex = sha256HexOfString('shun-verify:' + pair);
-  const n = parseInt(hex.slice(0, 8), 16) % 1000000;
-  return String(n).padStart(6, '0');
+  // 10 digits (~33 bits): with 6 digits a MITM could grind certificates
+  // until both legs show the same code. 40 bits of hash fit a double exactly.
+  const n = parseInt(hex.slice(0, 10), 16) % 10000000000;
+  return String(n).padStart(10, '0');
 }
 function chunkPlan(size, chunkSize) {
   const cs = chunkSize || CHUNK_SIZE;

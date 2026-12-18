@@ -248,8 +248,15 @@
             notifyHidden('シュン転送: 保存確認が取れませんでした', result.name + '（相手の画面で確認してください）');
           }
         } catch (e) {
-          sendQueue.splice(sendQueue.indexOf(item), 1);
           const reason = e && e.message ? e.message : String(e);
+          if (!entry.link.open || links.get(target) !== entry) {
+            // The link dropped mid-send: keep the file queued so it is sent
+            // again when the peer reconnects (the queue is drained then).
+            addListItem('send-list', '接続が切れたため送信を中断しました。つながったらもう一度送ります: ' + item.path.split(/[\\/]/).pop());
+            notifyHidden('シュン転送: 送信を中断', item.path.split(/[\\/]/).pop() + '（つながったら再送します）');
+            break;
+          }
+          sendQueue.splice(sendQueue.indexOf(item), 1);
           addListItem('send-list', '送信失敗: ' + item.path + ' — ' + reason);
           notifyHidden('シュン転送: 送信失敗', item.path.split(/[\\/]/).pop() + ' — ' + reason);
         }
@@ -304,15 +311,30 @@
     drainQueue(target);
   }
 
+  /* Files that run code when opened. Never auto-saved: the user always
+     sees a confirmation, even from the paired PC / "always auto" mode. */
+  const RISKY_EXT = /\.(exe|msi|bat|cmd|com|scr|pif|lnk|url|js|jse|vbs|vbe|wsf|wsh|hta|ps1|psm1|jar|reg|dll|cpl|msc|appx|msix)$/i;
+  let confirmChain = Promise.resolve();
+
   function confirmReceive(meta, peerKind, peerName, entry) {
     if (entry && !entry.transferReady) return Promise.resolve(false);
     if (settings.paused) return Promise.resolve(false);
     const mode = settings.receiveMode || 'paired-auto';
-    if (mode === 'always-auto') return Promise.resolve(true);
-    if (mode === 'paired-auto' && peerKind === 'paired') return Promise.resolve(true);
+    const risky = RISKY_EXT.test(meta.name);
+    // A one-time QR room has no secret behind it (anyone with the code can
+    // be the peer), so "always auto" never applies to it.
+    if (!risky && mode === 'always-auto' && peerKind !== 'room') return Promise.resolve(true);
+    if (!risky && mode === 'paired-auto' && peerKind === 'paired') return Promise.resolve(true);
+    // Ask one at a time: a second request from another link waits for its
+    // turn instead of overwriting (and stranding) the first dialog.
+    const p = confirmChain.then(() => askConfirm(meta, peerName, risky));
+    confirmChain = p.catch(() => {});
+    return p;
+  }
+  function askConfirm(meta, peerName, risky) {
     return new Promise(resolve => {
       confirmResolve = resolve;
-      $('confirm-text').textContent = (peerName || '相手') + ' からファイル「' + meta.name + '」(' + P.formatBytes(meta.size) + ') を受け取りますか？保存先: ' + (settings.saveFolder || '未設定');
+      $('confirm-text').textContent = (risky ? '【実行ファイルの可能性があります。心当たりがなければ受け取らないでください】 ' : '') + (peerName || '相手') + ' からファイル「' + meta.name + '」(' + P.formatBytes(meta.size) + ') を受け取りますか？保存先: ' + (settings.saveFolder || '未設定');
       $('confirm-overlay').style.display = 'flex';
       B.showWindow().catch(() => {});
       B.notify('シュン転送: 受信の確認', meta.name + ' を受け取りますか？').catch(() => {});
@@ -484,7 +506,7 @@
   }
   function showIphoneApprove(entry, pending) {
     $('iphone-approve-text').textContent = pending.peerName + ' がこのPCを覚えようとしています。iPhoneの画面と数字が同じか確認して、承認してください。承認すると次回からQRなしでこのiPhoneと送受信できます。';
-    $('iphone-approve-code').textContent = verificationCodeFor(entry) || '------';
+    $('iphone-approve-code').textContent = verificationCodeFor(entry) || '----------';
     $('iphone-approve-box').style.display = 'block';
     $('iphone-approve-box').dataset.peerId = pending.peerId;
     B.showWindow().catch(() => {});
@@ -628,12 +650,16 @@
 
   /* ---- PC<->PC first pairing ---- */
   function showVerification(entry) {
-    $('verify-code').textContent = verificationCodeFor(entry) || '------';
+    $('verify-code').textContent = verificationCodeFor(entry) || '----------';
     $('verify-box').style.display = 'block';
     setStatus('相手とつながりました。両方の画面の数字が同じか確認してください', '');
   }
   async function maybeFinishPairingAsHost(entry) {
     if (!pairingFlow || !pairingFlow.hostConfirmed || !pairingFlow.guestConfirmed || !pairingFlow.peerHello) return;
+    // Mint the secret once: a repeated confirm must not replace it after it
+    // was already handed to the guest.
+    if (pairingFlow.finished) return;
+    pairingFlow.finished = true;
     const secret = P.randomHex(32);
     const pairId = P.pairIdFromSecret(secret);
     settings.pairing = { peerId: pairingFlow.peerHello.deviceId, peerName: pairingFlow.peerHello.name || '相手PC', secret, pairId };
