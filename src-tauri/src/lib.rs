@@ -21,6 +21,10 @@ pub struct AppState {
     recv_counter: AtomicU64,
     quitting: AtomicBool,
     pending_paths: Mutex<Vec<String>>,
+    /// Set once the frontend has collected its startup paths. Before that,
+    /// drops are only queued (never emitted), so a path is delivered exactly
+    /// once: either via take_pending_paths or via the drop-paths event.
+    frontend_ready: AtomicBool,
     pause_item: Mutex<Option<CheckMenuItem<tauri::Wry>>>,
 }
 
@@ -33,9 +37,17 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+const LOG_MAX_BYTES: u64 = 1024 * 1024;
+
 fn log_line(path: &PathBuf, message: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    // Keep the log bounded: one rotated generation (.old) is enough.
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > LOG_MAX_BYTES {
+            let _ = std::fs::rename(path, path.with_extension("log.old"));
+        }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{}] {}", now_secs(), message);
@@ -133,7 +145,7 @@ fn get_data_paths(state: State<'_, AppState>) -> Value {
 
 /// Reset this app's own data (settings + pairing) without uninstalling.
 /// Received files in the save folder are deliberately left untouched.
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_settings_data(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     // Stop any in-flight receives so a reset cannot leave a half-written
     // temporary file behind in the old save folder.
@@ -171,7 +183,9 @@ fn clear_settings_data(app: AppHandle, state: State<'_, AppState>) -> Result<Val
     }))
 }
 
-#[tauri::command]
+// `async` commands run off the main thread: blocking dialogs and large
+// file I/O must not freeze the window / tray.
+#[tauri::command(async)]
 fn pick_save_folder(app: AppHandle) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
     let picked = app.dialog().file().blocking_pick_folder()?;
@@ -181,7 +195,7 @@ fn pick_save_folder(app: AppHandle) -> Option<String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn pick_files(app: AppHandle) -> Vec<String> {
     use tauri_plugin_dialog::DialogExt;
     match app.dialog().file().blocking_pick_files() {
@@ -196,12 +210,12 @@ fn pick_files(app: AppHandle) -> Vec<String> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn expand_paths(paths: Vec<String>) -> Vec<String> {
     files::expand_paths(&paths)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn file_info(path: String) -> Result<Value, String> {
     let p = PathBuf::from(&path);
     let meta = std::fs::metadata(&p).map_err(|e| e.to_string())?;
@@ -221,13 +235,13 @@ fn file_info(path: String) -> Result<Value, String> {
     }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_chunk(path: String, offset: u64, length: usize) -> Result<tauri::ipc::Response, String> {
     let bytes = files::read_chunk(&PathBuf::from(&path), offset, length)?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn recv_begin(state: State<'_, AppState>, name: String) -> Result<String, String> {
     let save_folder = state.settings.lock().unwrap().save_folder.clone();
     if save_folder.is_empty() {
@@ -257,7 +271,7 @@ fn recv_begin(state: State<'_, AppState>, name: String) -> Result<String, String
     Ok(id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn recv_write(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let recv_id = request
         .headers()
@@ -276,7 +290,7 @@ fn recv_write(state: State<'_, AppState>, request: tauri::ipc::Request<'_>) -> R
     st.write(&bytes)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn recv_finish(
     state: State<'_, AppState>,
     recv_id: String,
@@ -321,7 +335,13 @@ fn recv_finish(
         .ok_or_else(|| "保存先フォルダが分かりません".to_string())?
         .to_path_buf();
     let final_path = files::unique_path(&dir, &save_name)?;
-    std::fs::rename(&temp_path, &final_path).map_err(|e| e.to_string())?;
+    // unique_path reserved final_path with an empty placeholder; rename
+    // replaces it. On failure drop both so nothing is left behind.
+    if let Err(e) = std::fs::rename(&temp_path, &final_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        let _ = std::fs::remove_file(&final_path);
+        return Err(e.to_string());
+    }
     let saved_name = final_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -403,7 +423,14 @@ fn show_window(app: AppHandle) {
 
 #[tauri::command]
 fn app_log(state: State<'_, AppState>, message: String) {
-    log_line(&state.log_path, &message);
+    // One line per entry, bounded length (the message comes from the UI /
+    // peers' names, so never let it forge extra log lines or flood the disk).
+    let clean: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(500)
+        .collect();
+    log_line(&state.log_path, &clean);
 }
 
 #[tauri::command]
@@ -411,6 +438,8 @@ fn take_pending_paths(state: State<'_, AppState>) -> Vec<String> {
     let mut pending = state.pending_paths.lock().unwrap();
     let out = pending.clone();
     pending.clear();
+    // From now on drops are delivered by the drop-paths event only.
+    state.frontend_ready.store(true, Ordering::SeqCst);
     out
 }
 
@@ -483,14 +512,24 @@ pub fn run() {
             // paths brings the window up.
             let paths = existing_paths_from_args(&argv);
             if !paths.is_empty() {
+                // Deliver each drop exactly once: queue it until the frontend
+                // has collected its startup paths, then emit it as an event.
+                let mut emit_now = true;
                 if let Some(state) = app.try_state::<AppState>() {
-                    state.pending_paths.lock().unwrap().extend(paths.clone());
+                    let mut pending = state.pending_paths.lock().unwrap();
+                    if !state.frontend_ready.load(Ordering::SeqCst) {
+                        pending.extend(paths.clone());
+                        emit_now = false;
+                    }
+                    drop(pending);
                     log_line(
                         &state.log_path,
                         &format!("アイコンへのドロップを受け取りました（{}件、ウィンドウは開きません）", paths.len()),
                     );
                 }
-                let _ = app.emit("drop-paths", json!({ "paths": paths }));
+                if emit_now {
+                    let _ = app.emit("drop-paths", json!({ "paths": paths }));
+                }
                 // Only an unfinished first-run setup may surface the window
                 // on a drop (same decision as a cold start).
                 let setup_done = app
@@ -529,6 +568,8 @@ pub fn run() {
             let pending = existing_paths_from_args(&args);
             let autostart = is_autostart_launch(&args);
             let show_window = should_show_window(!pending.is_empty(), setup_done, autostart);
+            // Leftover temp files from a crash / forced quit mid-receive.
+            files::cleanup_orphan_parts(std::path::Path::new(&settings.save_folder));
             app.manage(AppState {
                 settings: Mutex::new(settings),
                 config_dir,
@@ -537,6 +578,7 @@ pub fn run() {
                 recv_counter: AtomicU64::new(0),
                 quitting: AtomicBool::new(false),
                 pending_paths: Mutex::new(pending),
+                frontend_ready: AtomicBool::new(false),
                 pause_item: Mutex::new(None),
             });
             build_tray(app.handle(), paused)?;

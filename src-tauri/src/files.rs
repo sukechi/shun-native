@@ -52,7 +52,7 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
         if path.is_file() {
             out.push(p.clone());
         } else if path.is_dir() {
-            collect_dir(&path, &mut out);
+            collect_dir(&path, &mut out, 0);
         }
         if out.len() >= MAX_EXPAND_FILES {
             break;
@@ -64,8 +64,12 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
     out
 }
 
-fn collect_dir(dir: &Path, out: &mut Vec<String>) {
-    if out.len() >= MAX_EXPAND_FILES {
+/// Folders deeper than this are not walked: a junction / symlink loop would
+/// otherwise recurse until the path length limit.
+const MAX_EXPAND_DEPTH: usize = 32;
+
+fn collect_dir(dir: &Path, out: &mut Vec<String>, depth: usize) {
+    if out.len() >= MAX_EXPAND_FILES || depth > MAX_EXPAND_DEPTH {
         return;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -75,7 +79,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<String>) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_dir(&path, out);
+            collect_dir(&path, out, depth + 1);
         } else if path.is_file() {
             out.push(path.to_string_lossy().to_string());
         }
@@ -91,7 +95,12 @@ pub fn sanitize_file_name(name: &str) -> String {
     let mut n: String = name
         .chars()
         .map(|c| {
-            if "/\\:*?\"<>|".contains(c) || (c as u32) < 0x20 {
+            // Also neutralise bidi controls (U+202E etc.) that make
+            // "photo<RLO>gpj.exe" look like a .jpg.
+            if "/\\:*?\"<>|".contains(c)
+                || (c as u32) < 0x20
+                || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            {
                 '_'
             } else {
                 c
@@ -143,14 +152,39 @@ pub fn candidate_name(name: &str, i: usize) -> String {
     format!("{} ({}){}", base, i, ext)
 }
 
+/// Pick a free file name and reserve it atomically with an empty
+/// placeholder (create_new), so two receives cannot choose the same name.
+/// The caller replaces the placeholder via rename.
 pub fn unique_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     for i in 0..1000 {
         let cand = dir.join(candidate_name(name, i));
-        if !cand.exists() {
-            return Ok(cand);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&cand)
+        {
+            Ok(_) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
     }
     Err("同名ファイルが多すぎて保存名を決められませんでした".to_string())
+}
+
+/// Remove `.shun-recv-*.part` temp files left by a crash or forced quit.
+/// Called at startup, before any receive can be in flight.
+pub fn cleanup_orphan_parts(dir: &Path) {
+    if dir.as_os_str().is_empty() {
+        return;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".shun-recv-") && name.ends_with(".part") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 pub struct RecvState {
@@ -203,6 +237,7 @@ mod tests {
         assert_eq!(sanitize_file_name("com1"), "_com1");
         assert_eq!(sanitize_file_name("..."), "file");
         assert_eq!(sanitize_file_name("素材 01.mov"), "素材 01.mov");
+        assert_eq!(sanitize_file_name("photo\u{202E}gpj.exe"), "photo_gpj.exe");
     }
 
     #[test]
