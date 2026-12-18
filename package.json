@@ -1,1 +1,10 @@
-{"description": "Shun Transfer Windows resident companion (Tauri 2)", "name": "shun-transfer-native", "private": true, "scripts": {"check": "node --check src/protocol.js && node --check src/signaling.js && node --check src/transfer.js && node --check src/bridge.js && node --check src/app.js", "test": "node tests/protocol.test.mjs && node tests/transfer.test.mjs && node tests/pairing.test.mjs && node tests/browser-pairing.test.mjs && node tests/speed.test.mjs"}, "version": "0.2.1"}
+{
+  "description": "Shun Transfer Windows resident companion (Tauri 2)",
+  "name": "shun-transfer-native",
+  "private": true,
+  "scripts": {
+    "check": "node --check src/protocol.js && node --check src/signaling.js && node --check src/transfer.js && node --check src/bridge.js && node --check src/app.js",
+    "test": "node tests/protocol.test.mjs && node tests/transfer.test.mjs && node tests/pairing.test.mjs && node tests/browser-pairing.test.mjs && node tests/speed.test.mjs"
+  },
+  "version": "0.2.2"
+}
